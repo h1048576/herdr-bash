@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "title": "Quick Bash",
+  "palette": [
+    {
+      "title": "Toggle Git Bash Drawer",
+      "command": "herdr-bash.toggle",
+      "words": "bash git terminal drawer shell bottom quick"
+    },
+    {
+      "title": "Open Git Bash Drawer",
+      "command": "herdr-bash.open",
+      "words": "bash git terminal drawer shell open"
+    },
+    {
+      "title": "Close Git Bash Drawer",
+      "command": "herdr-bash.close",
+      "words": "bash git terminal drawer shell close hide"
+    }
+  ]
+}
