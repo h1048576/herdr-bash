@@ -44,7 +44,6 @@ import {
   sendCdToBash,
   normalizeComparablePath,
   formatDisplayCwd,
-  folderBasename,
   readCoreTabTree,
   findPaneRectInTree,
 } from "./bash.js";
