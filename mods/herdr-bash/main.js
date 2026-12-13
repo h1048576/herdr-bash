@@ -615,14 +615,6 @@ export default class HerdrBash extends View {
             // Singleton terminal is busy: never spawn a second one or corrupt stdin.
             // Float it open so the user can view output or Ctrl+C, and wait until idle to cd.
             this.pendingTargetCwd = needsCd ? targetCwd : null;
-            notify({
-              title: "Git Bash 正在运行任务",
-              body: needsCd
-                ? `等待当前任务结束后自动切换至 ${folderBasename(targetCwd)}`
-                : "等待当前任务结束后可继续操作",
-              level: "info",
-              timeout: 2400,
-            });
           } else {
             this.pendingTargetCwd = null;
             if (needsCd) {
@@ -874,27 +866,30 @@ export default class HerdrBash extends View {
         cx.stop_propagation();
         this.toggleDrawer(cx);
       })
-      .when(spawning || busy, (el) =>
-        el.child(
-          svg("mods/herdr-bash/icons/spinner.svg")
-            .size(12)
-            .flex_none()
-            .text_color(busy ? t.working : t.accent)
-            .spin(900),
-        ),
-      )
-      .when(!spawning && !busy, (el) =>
-        el.child(
-          svg("mods/herdr-bash/icons/terminal.svg")
-            .size(12.5)
-            .flex_none()
-            .text_color(active ? t.accent : t.muted),
-        ),
+      .child(
+        svg("mods/herdr-bash/icons/terminal.svg")
+          .size(12.5)
+          .flex_none()
+          .text_color(busy ? t.working : active ? t.accent : t.muted),
       )
       .child(div().font_medium().child("bash"))
-      .when(spawning, (el) => el.child(div().text_size(10.5).text_color(t.dim).child("启动中")))
-      .when(!spawning && busy, (el) =>
-        el.child(div().text_size(10.5).text_color(t.working).child("运行中")),
+      .child(
+        div()
+          .w(12)
+          .h(12)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .when(spawning || busy, (el) =>
+            el.child(
+              svg("mods/herdr-bash/icons/spinner.svg")
+                .size(11.5)
+                .flex_none()
+                .text_color(busy ? t.working : t.accent)
+                .spin(900),
+            ),
+          ),
       );
   }
 
@@ -964,7 +959,6 @@ export default class HerdrBash extends View {
     const hDir = home();
     const cwdDisplay = formatDisplayCwd(st.bashCwd || "", hDir);
     const busy = Boolean(st.busy);
-    const pendingCwd = st.pendingTargetCwd || null;
     const shortcut = this.bashShortcutHint();
 
     const handleOutsideClick = (event, cx) => {
@@ -1022,44 +1016,6 @@ export default class HerdrBash extends View {
             .text_color(t.dim)
             .child(svg("mods/herdr-bash/icons/folder.svg").size(12).flex_none())
             .child(div().truncate().child(cwdDisplay)),
-        ),
-      )
-      .when(busy, (el) =>
-        el.child(
-          h_flex()
-            .flex_none()
-            .h(18)
-            .px(7)
-            .gap(5)
-            .items_center()
-            .rounded(4)
-            .bg(t.working + "22")
-            .text_size(11)
-            .text_color(t.working)
-            .child(svg("mods/herdr-bash/icons/spinner.svg").size(11).flex_none().spin(900))
-            .child(
-              pendingCwd
-                ? `运行中 · 结束后切至 ${folderBasename(pendingCwd)}`
-                : "运行中 · 等待当前任务结束",
-            )
-            .when(Boolean(pendingCwd), (pill) =>
-              pill.child(
-                div()
-                  .id("bash-cancel-pending-cd")
-                  .ml(3)
-                  .px(4)
-                  .rounded(3)
-                  .cursor_pointer()
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    setShared(SHARED_CMD, { cmd: "cancel-pending-cd", seq: Date.now() + Math.random() });
-                  })
-                  .child("取消"),
-              ),
-            ),
         ),
       )
       .child(div().flex_1())
