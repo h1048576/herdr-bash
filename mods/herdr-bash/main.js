@@ -67,6 +67,20 @@ const SHARED_BTN_DOWN_AT = "herdrBash.btnDownAt";
 const SHARED_CMD = "herdrBash.cmd";
 const SHARED_CLOSED_ID = "herdrBash.closedId";
 
+const HEADER_BG = "#C7E8FF30";
+const HEADER_BORDER = "#BAE6FD3D";
+const HEADER_TEXT = "#E0F2FE";
+const HEADER_SUBTEXT = "#BAE6FDB8";
+const HEADER_BUSY = "#FCD34D";
+const HEADER_CLOSE_HOVER = "#BAE6FD2E";
+const FLOAT_ROOT_BG = "#101620CC";
+const FLOAT_BORDER_COLOR = "#BAE6FD55";
+
+function nextSharedCmdSeq() {
+  const prev = Number(shared(SHARED_CMD)?.seq);
+  return Number.isFinite(prev) ? prev + 1 : 1;
+}
+
 // Match native workspace-status shortcut formatting
 function formatShortcut(shortcut, mac) {
   const labels = mac
@@ -176,13 +190,25 @@ export default class HerdrBash extends View {
         // Forward mod commands if Herdr routes nextCommand() to this mounted copy
         cx.spawn(async () => {
           for (;;) {
-            const cmd = await nextCommand();
-            if (cmd === "toggle" || cmd === "close" || cmd === "blur") {
-              if (this.overlayId) closeOverlay(this.overlayId);
-              setShared(SHARED_CMD, { cmd, seq: Date.now() + Math.random() });
-            } else if (cmd) {
-              setShared(SHARED_CMD, { cmd, seq: Date.now() + Math.random() });
-            }
+            try {
+              const cmd = await nextCommand();
+              if (cmd === "toggle" || cmd === "close" || cmd === "blur") {
+                if (this.overlayId) closeOverlay(this.overlayId);
+                setShared(SHARED_CMD, {
+                  cmd,
+                  overlayId: this.overlayId,
+                  at: Date.now(),
+                  seq: nextSharedCmdSeq(),
+                });
+              } else if (cmd) {
+                setShared(SHARED_CMD, {
+                  cmd,
+                  overlayId: this.overlayId,
+                  at: Date.now(),
+                  seq: nextSharedCmdSeq(),
+                });
+              }
+            } catch {}
           }
         });
       }
@@ -196,6 +222,7 @@ export default class HerdrBash extends View {
     this.bashCwd = prev.bashCwd || null;
     this.busy = Boolean(prev.busy);
     this.spawning = false;
+    this.opening = false;
     this.overlayId = null;
     this.overlayWidth = DEFAULT_FLOAT_HEIGHT * 2;
     this.overlayHeight = DEFAULT_FLOAT_HEIGHT;
@@ -204,8 +231,10 @@ export default class HerdrBash extends View {
     this.hasSeenLive = false;
     this.hasGainedFocus = false;
     this.focusAtOpen = "";
+    this.stackActiveAtOpen = WORK_BODY_ID;
     this.blurScheduled = false;
     this.pendingTargetCwd = null;
+    this.cdInFlightTarget = null;
     this.lastPaneId = prev.lastPaneId || null;
     this.lastPaneTerminal = prev.lastPaneTerminal || null;
     this.lastPaneCwd = prev.lastPaneCwd || null;
@@ -306,10 +335,26 @@ export default class HerdrBash extends View {
   startCommandLoop(cx) {
     cx.spawn(async (cx) => {
       for (;;) {
-        const cmd = await nextCommand();
-        this.handleCommand(cmd, cx);
+        try {
+          const cmd = await nextCommand();
+          if (cmd) this.handleCommand(cmd, cx);
+        } catch {}
       }
     });
+  }
+
+  dispatchCdToBash(addr, targetCwd) {
+    if (!addr || !targetCwd) return;
+    const norm = normalizeComparablePath(targetCwd);
+    if (!norm || this.cdInFlightTarget === norm) return;
+    this.cdInFlightTarget = norm;
+    sendCdToBash(addr, targetCwd)
+      .catch(() => false)
+      .finally(() => {
+        if (this.cdInFlightTarget === norm) {
+          this.cdInFlightTarget = null;
+        }
+      });
   }
 
   startStateWatcher(cx) {
@@ -349,8 +394,8 @@ export default class HerdrBash extends View {
       const target = this.pendingTargetCwd;
       this.pendingTargetCwd = null;
       if (normalizeComparablePath(target) !== normalizeComparablePath(this.bashCwd)) {
-        await sendCdToBash(this.bashAddr, target);
         this.bashCwd = target;
+        this.dispatchCdToBash(this.bashAddr, target);
       }
     }
 
@@ -542,7 +587,47 @@ export default class HerdrBash extends View {
     return `${f.space ?? ""}|${f.tab ?? ""}|${f.pane ?? ""}|${f.terminal ?? ""}`;
   }
 
+  reconcileClosedOverlay() {
+    if (this.overlayId && shared(SHARED_CLOSED_ID) === this.overlayId) {
+      this.overlayId = null;
+      this.hasGainedFocus = false;
+      this.blurScheduled = false;
+      this.pendingTargetCwd = null;
+      return true;
+    }
+    return false;
+  }
+
+  restoreLastPaneFocus() {
+    if (!this.lastPaneId) return;
+    const paneStillExists = panes().some((p) => p.pane === this.lastPaneId);
+    if (paneStillExists) {
+      run("pane.focus", { pane: this.lastPaneId });
+    }
+  }
+
   toggleDrawer(cx) {
+    this.reconcileClosedOverlay();
+
+    // If float-header just closed this overlay on the same toggle broadcast, avoid reopening it
+    const forwarded = shared(SHARED_CMD);
+    if (
+      !this.overlayId &&
+      forwarded &&
+      typeof forwarded === "object" &&
+      forwarded.cmd === "toggle" &&
+      Date.now() - Number(forwarded.at || 0) < 150
+    ) {
+      const seq = Number(forwarded.seq) || 0;
+      if (seq > this.lastHandledCmdSeq) {
+        this.lastHandledCmdSeq = seq;
+      }
+      this.publishState();
+      this.restoreLastPaneFocus();
+      cx.notify();
+      return;
+    }
+
     if (this.overlayId) {
       this.closeDrawer(cx, { restoreFocus: true });
     } else {
@@ -551,6 +636,8 @@ export default class HerdrBash extends View {
   }
 
   openDrawer(cx) {
+    this.reconcileClosedOverlay();
+
     if (this.spawning) {
       notify({
         title: "Git Bash 正在启动中",
@@ -560,8 +647,9 @@ export default class HerdrBash extends View {
       });
       return;
     }
-    if (this.overlayId) return;
+    if (this.opening || this.overlayId) return;
 
+    this.opening = true;
     this.captureActivePaneContext();
 
     cx.spawn(async (cx) => {
@@ -570,6 +658,7 @@ export default class HerdrBash extends View {
         const allTerms = terminals();
         const existing = findLiveQuickBash(allTerms, this.bashAddr);
         let addr = null;
+        let cdTargetAfterOpen = null;
 
         if (!existing) {
           this.spawning = true;
@@ -617,7 +706,7 @@ export default class HerdrBash extends View {
           } else {
             this.pendingTargetCwd = null;
             if (needsCd) {
-              await sendCdToBash(addr, targetCwd);
+              cdTargetAfterOpen = targetCwd;
               this.bashCwd = targetCwd;
             }
           }
@@ -629,6 +718,7 @@ export default class HerdrBash extends View {
         this.openedAt = Date.now();
         this.hasGainedFocus = false;
         this.focusAtOpen = this.focusSig();
+        this.stackActiveAtOpen = findNode(layout(), WORK_STACK_ID)?.active ?? WORK_BODY_ID;
         this.blurScheduled = false;
 
         const id = openOverlay({
@@ -640,8 +730,8 @@ export default class HerdrBash extends View {
           layout: {
             id: "bash-float-root",
             type: "column",
-            background: "background",
-            border: { width: 1, color: "input" },
+            background: FLOAT_ROOT_BG,
+            border: { width: 1, color: FLOAT_BORDER_COLOR },
             radius: 8,
             shadow: "lg",
             resizable: false,
@@ -662,9 +752,16 @@ export default class HerdrBash extends View {
         });
 
         this.overlayId = id;
+        this.opening = false;
         this.publishState();
         cx.notify();
+
+        // Dispatch cd asynchronously after opening so hc send's 5s agent-turn wait never blocks the UI
+        if (cdTargetAfterOpen) {
+          this.dispatchCdToBash(addr, cdTargetAfterOpen);
+        }
       } catch (err) {
+        this.opening = false;
         this.spawning = false;
         this.publishState();
         cx.notify();
@@ -679,8 +776,12 @@ export default class HerdrBash extends View {
   }
 
   closeDrawer(cx, { restoreFocus = false } = {}) {
+    this.reconcileClosedOverlay();
     const id = this.overlayId;
-    if (!id) return;
+    if (!id) {
+      if (restoreFocus) this.restoreLastPaneFocus();
+      return;
+    }
 
     this.overlayId = null;
     this.hasGainedFocus = false;
@@ -693,11 +794,8 @@ export default class HerdrBash extends View {
       closeOverlay(id);
     } catch {}
 
-    if (restoreFocus && this.lastPaneId) {
-      const paneStillExists = panes().some((p) => p.pane === this.lastPaneId);
-      if (paneStillExists) {
-        run("pane.focus", { pane: this.lastPaneId });
-      }
+    if (restoreFocus) {
+      this.restoreLastPaneFocus();
     }
     cx.notify();
   }
@@ -706,10 +804,11 @@ export default class HerdrBash extends View {
     if (checking()) return;
 
     // Sync if the popup overlay was dismissed natively by GPUI (e.g. click outside)
-    if (this.overlayId && shared(SHARED_CLOSED_ID) === this.overlayId) {
-      this.overlayId = null;
-      this.hasGainedFocus = false;
-      this.pendingTargetCwd = null;
+    if (this.reconcileClosedOverlay()) {
+      const forwarded = shared(SHARED_CMD);
+      if (forwarded && typeof forwarded === "object" && Number(forwarded.seq) > this.lastHandledCmdSeq) {
+        this.lastHandledCmdSeq = Number(forwarded.seq);
+      }
       cx.timer.after(0, (cx) => {
         this.publishState();
         cx.notify();
@@ -764,9 +863,9 @@ export default class HerdrBash extends View {
 
     if (!this.overlayId) return;
 
-    // Collapse if work-stack switched away to Kanban or History
+    // Collapse if work-stack switched away after opening (allow opening from Kanban or History)
     const stack = findNode(layout(), WORK_STACK_ID);
-    if (stack && stack.active !== WORK_BODY_ID) {
+    if (stack && this.stackActiveAtOpen && stack.active !== this.stackActiveAtOpen) {
       if (!this.blurScheduled) {
         this.blurScheduled = true;
         cx.timer.after(0, (cx) => {
@@ -953,7 +1052,6 @@ export default class HerdrBash extends View {
   }
 
   renderFloatHeader(cx) {
-    const t = theme();
     const st = getSharedState();
     const hDir = home();
     const cwdDisplay = formatDisplayCwd(st.bashCwd || "", hDir);
@@ -982,7 +1080,12 @@ export default class HerdrBash extends View {
         const latest = getSharedState();
         if (latest.drawerOpen) {
           if (this.overlayId) closeOverlay(this.overlayId);
-          setShared(SHARED_CMD, { cmd: "blur", seq: Date.now() + Math.random() });
+          setShared(SHARED_CMD, {
+            cmd: "blur",
+            overlayId: this.overlayId,
+            at: Date.now(),
+            seq: nextSharedCmdSeq(),
+          });
         }
       });
     };
@@ -993,18 +1096,19 @@ export default class HerdrBash extends View {
       .px(12)
       .gap(8)
       .items_center()
-      .bg(t.chrome)
+      .bg(HEADER_BG)
+      .rounded_t(7)
       .border_b(1)
-      .border_color(t.border)
+      .border_color(HEADER_BORDER)
       .text_size(12)
       .on_mouse_down_out(handleOutsideClick)
       .child(
         svg("mods/herdr-bash/icons/terminal.svg")
           .size(13)
           .flex_none()
-          .text_color(busy ? t.working : t.accent),
+          .text_color(busy ? HEADER_BUSY : HEADER_TEXT),
       )
-      .child(div().flex_none().font_semibold().text_color(t.foreground).child("Git Bash"))
+      .child(div().flex_none().font_semibold().text_color(HEADER_TEXT).child("Git Bash"))
       .when(Boolean(cwdDisplay), (el) =>
         el.child(
           h_flex()
@@ -1012,13 +1116,13 @@ export default class HerdrBash extends View {
             .flex_shrink(1)
             .gap(4)
             .items_center()
-            .text_color(t.dim)
+            .text_color(HEADER_SUBTEXT)
             .child(svg("mods/herdr-bash/icons/folder.svg").size(12).flex_none())
             .child(div().truncate().child(cwdDisplay)),
         ),
       )
       .child(div().flex_1())
-      .child(div().flex_none().text_size(11).text_color(t.dim).child(shortcut))
+      .child(div().flex_none().text_size(11).text_color(HEADER_SUBTEXT).child(shortcut))
       .child(
         div()
           .id("bash-float-close")
@@ -1026,14 +1130,19 @@ export default class HerdrBash extends View {
           .p(3)
           .rounded(4)
           .cursor_pointer()
-          .text_color(t.dim)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .text_color(HEADER_SUBTEXT)
+          .hover((s) => s.bg(HEADER_CLOSE_HOVER).text_color(HEADER_TEXT))
           .tooltip(`收起（${shortcut}）`)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => {
             cx.stop_propagation();
             if (this.overlayId) closeOverlay(this.overlayId);
-            setShared(SHARED_CMD, { cmd: "close", seq: Date.now() + Math.random() });
+            setShared(SHARED_CMD, {
+              cmd: "close",
+              overlayId: this.overlayId,
+              at: Date.now(),
+              seq: nextSharedCmdSeq(),
+            });
           })
           .child(svg("mods/herdr-bash/icons/close.svg").size(13)),
       );
