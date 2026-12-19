@@ -156,8 +156,10 @@ export function buildBashRcContent(statePosixPath, cdTargetPosixPath) {
     "# Zero-fork busy/idle state tracking for herdr-bash",
     `__herdr_quick_bash_state_file='${escapedState}'`,
     `__herdr_quick_bash_cd_file='${escapedCdTarget}'`,
+    "unset __herdr_quick_bash_idle_pwd",
     "__herdr_quick_bash_precmd() {",
-    `  printf 'idle|%s|${STATE_PROTO_CD_V2}\\n' "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null`,
+    "  [[ ${__herdr_quick_bash_idle_pwd:-} == \"$PWD\" ]] && return 0",
+    `  printf 'idle|%s|${STATE_PROTO_CD_V2}\\n' "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null && __herdr_quick_bash_idle_pwd=$PWD`,
     "}",
     "if [[ \"${PROMPT_COMMAND@a}\" == *a* ]]; then",
     "  PROMPT_COMMAND+=(__herdr_quick_bash_precmd)",
@@ -167,7 +169,7 @@ export function buildBashRcContent(statePosixPath, cdTargetPosixPath) {
     "  PROMPT_COMMAND=\"__herdr_quick_bash_precmd\"",
     "fi",
     "if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then",
-    `  PS0='\${ printf "busy|%s|${STATE_PROTO_CD_V2}" "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null; }'"\${PS0:-}"`,
+    `  PS0='\${ unset __herdr_quick_bash_idle_pwd; printf "busy|%s|${STATE_PROTO_CD_V2}" "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null; }'"\${PS0:-}"`,
     "fi",
     "",
     "# Bracketed-paste-free automatic cd triggered via Readline key sequence (Ctrl+G Ctrl+X Ctrl+])",
@@ -180,12 +182,12 @@ export function buildBashRcContent(statePosixPath, cdTargetPosixPath) {
     "  target=\"${target%$'\\r'}\"",
     "  if [ -z \"$READLINE_LINE\" ] && [ -n \"$target\" ] && [ -d \"$target\" ]; then",
     "    builtin cd -- \"$target\" 2>/dev/null || true",
-    `    printf 'idle|%s|${STATE_PROTO_CD_V2}\\n' "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null`,
     "    bind '\"\\C-x\\C-_\": accept-line' 2>/dev/null",
     "  else",
-    `    printf 'idle|%s|${STATE_PROTO_CD_V2}\\n' "$PWD" >| "$__herdr_quick_bash_state_file" 2>/dev/null`,
     "    bind '\"\\C-x\\C-_\": \"\"' 2>/dev/null",
     "  fi",
+    "  unset __herdr_quick_bash_idle_pwd",
+    "  __herdr_quick_bash_precmd",
     "}",
     "for __herdr_km in emacs vi-insert vi-command; do",
     "  bind -m \"$__herdr_km\" '\"\\C-x\\C-_\": \"\"' 2>/dev/null",
@@ -215,12 +217,11 @@ export async function ensureBashInitFiles(initialCwd) {
   const cdTargetPath = getCdTargetFilePath();
   const statePosix = toPosixPath(statePath);
   const cdTargetPosix = toPosixPath(cdTargetPath);
-  await writeFileForce(rcPath, buildBashRcContent(statePosix, cdTargetPosix));
-  await writeFileForce(
-    statePath,
-    `starting|${toBashCdPath(initialCwd || "")}|${STATE_PROTO_CD_V2}\n`,
-  );
-  await writeFileForce(cdTargetPath, "");
+  await Promise.all([
+    writeFileForce(rcPath, buildBashRcContent(statePosix, cdTargetPosix)),
+    writeFileForce(statePath, `starting|${toBashCdPath(initialCwd || "")}|${STATE_PROTO_CD_V2}\n`),
+    writeFileForce(cdTargetPath, ""),
+  ]);
   return {
     dir,
     rcPath,
@@ -272,14 +273,13 @@ export function detectGitBashCandidates(allTerminals = []) {
 }
 
 export function findLiveQuickBash(allTerminals = [], rememberedAddr = null) {
-  const live = allTerminals.filter((t) => t && t.state === "live");
-  const byLabel = live.find((t) => t.labels?.[QUICK_BASH_LABEL_KEY] === QUICK_BASH_LABEL_VAL);
-  if (byLabel) return byLabel;
-  if (rememberedAddr) {
-    const byAddr = live.find((t) => t.address === rememberedAddr);
-    if (byAddr) return byAddr;
+  let remembered = null;
+  for (const t of allTerminals) {
+    if (t?.state !== "live") continue;
+    if (t.labels?.[QUICK_BASH_LABEL_KEY] === QUICK_BASH_LABEL_VAL) return t;
+    if (rememberedAddr && t.address === rememberedAddr) remembered = t;
   }
-  return null;
+  return remembered;
 }
 
 export async function spawnQuickBash(initialCwd, allTerminals = []) {
@@ -331,25 +331,27 @@ export async function queryTerminalCwd(address) {
   }
 }
 
-export async function sendCdToBash(address, targetCwd) {
+export async function sendCdToBash(address, targetCwd, state, canSend = () => true) {
   if (!address || !targetCwd) return false;
   const path = toBashCdPath(targetCwd);
   if (!path) return false;
 
-  const state = await readBashState();
+  state ??= await readBashState();
+  if (state.status !== "idle" || !canSend()) return false;
   if (state.cdViaFile) {
     try {
-      await fs.mkdir(getDataDir(), { recursive: true });
       await fs.writeFile(getCdTargetFilePath(), `${path}\n`, "utf8");
+      if (!canSend()) return false;
       const r = await hc(["keys", address, "ctrl+g", "ctrl+x", "ctrl+]"]);
       if (r.code === 0) return true;
     } catch {}
   }
 
   // Fallback for pre-cdv2 bash sessions: abort any pending Esc/prefix before bracketed-paste send.
+  if (!canSend()) return false;
   await hc(["keys", address, "ctrl+g"]).catch(() => null);
   const cmd = toBashCdCommand(targetCwd);
-  if (!cmd) return false;
+  if (!cmd || !canSend()) return false;
   const r = await hc(["send", address, cmd]);
   return r.code === 0;
 }
